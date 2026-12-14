@@ -1,0 +1,6 @@
+{
+  "name": "RISE",
+  "description": "A three-part dynamic floating desktop sticky note with an adaptive vertical workflow layout for Tasks, On Going, Pending Completion, and Completed work.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

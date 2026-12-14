@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "Task": {
+      "title": "Task",
+      "description": "A workflow task item flowing vertically through Tasks, On Going, Pending Completion, and Completed stages.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated user ID owning this task.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Primary task title.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional task notes or context.",
+          "minLength": 0,
+          "maxLength": 800
+        },
+        "stage": {
+          "type": "string",
+          "description": "Current workflow stage.",
+          "enum": ["tasks", "ongoing", "pending", "completed"]
+        },
+        "priority": {
+          "type": "string",
+          "description": "Task priority level.",
+          "enum": ["normal", "high"]
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Whether a completed task is archived."
+        },
+        "order": {
+          "type": "number",
+          "description": "Manual ordering weight within a stage."
+        },
+        "startedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when task first entered On Going, or 0."
+        },
+        "pendingAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when task entered Pending Completion, or 0."
+        },
+        "completedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when task was completed, or 0."
+        },
+        "archivedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when task was archived, or 0."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of task creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last task update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "notes",
+        "stage",
+        "priority",
+        "archived",
+        "order",
+        "startedAtMs",
+        "pendingAtMs",
+        "completedAtMs",
+        "archivedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LayoutPreferences": {
+      "title": "LayoutPreferences",
+      "description": "Persistent user preferences for the floating RISE window and dynamic three-part layout engine.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated user ID owning these preferences.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "layoutMode": {
+          "type": "string",
+          "description": "Adaptive layout engine mode.",
+          "enum": ["auto", "manual"]
+        },
+        "windowWidth": {
+          "type": "number",
+          "description": "Preferred floating window width in pixels."
+        },
+        "windowHeight": {
+          "type": "number",
+          "description": "Preferred floating window height in pixels."
+        },
+        "manualTasksRatio": {
+          "type": "number",
+          "description": "Manual vertical allocation ratio for upper Tasks container."
+        },
+        "manualMiddleRatio": {
+          "type": "number",
+          "description": "Manual vertical allocation ratio for unified Middle container."
+        },
+        "manualOngoingSubRatio": {
+          "type": "number",
+          "description": "Manual internal vertical ratio for On Going within Middle container."
+        },
+        "theme": {
+          "type": "string",
+          "description": "Surface theme preference.",
+          "enum": ["light", "dark"]
+        },
+        "showArchived": {
+          "type": "boolean",
+          "description": "Whether archived completed tasks are shown."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last preference update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "layoutMode",
+        "windowWidth",
+        "windowHeight",
+        "manualTasksRatio",
+        "manualMiddleRatio",
+        "manualOngoingSubRatio",
+        "theme",
+        "showArchived",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": {
+        "$ref": "#/entities/Task"
+      },
+      "description": "Private user workflow tasks scoped to owner userId."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": {
+        "$ref": "#/entities/LayoutPreferences"
+      },
+      "description": "Private user layout and window preferences scoped to owner userId."
+    }
+  }
+}
