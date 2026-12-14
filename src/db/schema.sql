@@ -1,0 +1,50 @@
+-- RISE Netlify Database (Neon PostgreSQL) Schema
+
+CREATE TABLE IF NOT EXISTS rise_workspaces (
+  id TEXT PRIMARY KEY,
+  passcode_hash TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS rise_sessions (
+  token_hash TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES rise_workspaces(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_rise_sessions_workspace
+  ON rise_sessions(workspace_id);
+
+CREATE TABLE IF NOT EXISTS rise_tasks (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES rise_workspaces(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  stage TEXT NOT NULL CHECK (stage IN ('tasks', 'ongoing', 'pending', 'completed')),
+  priority TEXT NOT NULL CHECK (priority IN ('normal', 'high')),
+  archived BOOLEAN NOT NULL DEFAULT FALSE,
+  sort_order DOUBLE PRECISION NOT NULL DEFAULT 1000,
+  started_at_ms BIGINT NOT NULL DEFAULT 0,
+  pending_at_ms BIGINT NOT NULL DEFAULT 0,
+  completed_at_ms BIGINT NOT NULL DEFAULT 0,
+  archived_at_ms BIGINT NOT NULL DEFAULT 0,
+  created_at_ms BIGINT NOT NULL,
+  updated_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rise_tasks_workspace_stage
+  ON rise_tasks(workspace_id, stage, sort_order);
+
+CREATE TABLE IF NOT EXISTS rise_preferences (
+  workspace_id TEXT PRIMARY KEY REFERENCES rise_workspaces(id) ON DELETE CASCADE,
+  layout_mode TEXT NOT NULL CHECK (layout_mode IN ('auto', 'manual')),
+  window_width INTEGER NOT NULL,
+  window_height INTEGER NOT NULL,
+  manual_tasks_ratio DOUBLE PRECISION NOT NULL,
+  manual_middle_ratio DOUBLE PRECISION NOT NULL,
+  manual_ongoing_sub_ratio DOUBLE PRECISION NOT NULL,
+  theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')),
+  show_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at_ms BIGINT NOT NULL
+);

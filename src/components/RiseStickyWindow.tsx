@@ -4,22 +4,21 @@ import {
   CheckCircle2,
   ChevronsUpDown,
   Clock,
-  Cloud,
-  CloudOff,
   CornerRightDown,
+  Database,
   GripHorizontal,
   ListTodo,
   LogOut,
   Moon,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
   Sun,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
 import {
   COMPLETED_MIN_HEIGHT,
   CONTAINER_GAP_TOTAL,
@@ -44,8 +43,9 @@ import type {
 import { ScrollableTaskList } from './ScrollableTaskList';
 
 interface RiseStickyWindowProps {
-  user: User | null;
+  workspaceId: string | null;
   isCloudMode: boolean;
+  databaseConfigured: boolean;
   syncing: boolean;
   authError: string | null;
   localDraftCount: number;
@@ -70,8 +70,13 @@ interface RiseStickyWindowProps {
   onDeleteTask: (taskId: string) => Promise<void>;
   onImportLocalDrafts: () => Promise<void>;
   onLoadSampleWorkflow: () => Promise<void>;
-  onSignIn: () => Promise<void>;
-  onSignOut: () => Promise<void>;
+  onConnectWorkspace: (
+    workspaceId: string,
+    passcode: string,
+    mode: 'create' | 'signin'
+  ) => Promise<boolean>;
+  onDisconnectWorkspace: () => Promise<void>;
+  onRefreshCloud: () => Promise<void>;
 }
 
 const WINDOW_PRESETS = [
@@ -83,8 +88,9 @@ const WINDOW_PRESETS = [
 type DragKind = 'none' | 'upper' | 'lower' | 'middle-move' | 'middle-sub' | 'window';
 
 export const RiseStickyWindow: React.FC<RiseStickyWindowProps> = ({
-  user,
+  workspaceId,
   isCloudMode,
+  databaseConfigured,
   syncing,
   authError,
   localDraftCount,
@@ -99,8 +105,9 @@ export const RiseStickyWindow: React.FC<RiseStickyWindowProps> = ({
   onDeleteTask,
   onImportLocalDrafts,
   onLoadSampleWorkflow,
-  onSignIn,
-  onSignOut,
+  onConnectWorkspace,
+  onDisconnectWorkspace,
+  onRefreshCloud,
 }) => {
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskPriority, setNewTaskPriority] = useState<TaskPriority>('normal');
@@ -108,6 +115,9 @@ export const RiseStickyWindow: React.FC<RiseStickyWindowProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [workspaceMode, setWorkspaceMode] = useState<'signin' | 'create'>('signin');
+  const [workspaceInput, setWorkspaceInput] = useState('');
+  const [passcodeInput, setPasscodeInput] = useState('');
   const [activeDrag, setActiveDrag] = useState<DragKind>('none');
 
   const [measuredHeights, setMeasuredHeights] = useState<MeasuredContentHeights>({
@@ -617,28 +627,19 @@ export const RiseStickyWindow: React.FC<RiseStickyWindowProps> = ({
             )}
           </div>
 
-          {/* Synchronization Trigger */}
+          {/* Netlify Database Synchronization Trigger */}
           <div className="relative shrink-0" ref={accountRef}>
-            {isCloudMode && user ? (
+            {isCloudMode && workspaceId ? (
               <button
                 type="button"
                 onClick={() => {
                   setAccountOpen((prev) => !prev);
                   setSettingsOpen(false);
                 }}
-                title={user.email || 'Cloud synced'}
-                className="inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-lg bg-[#F0EEFF] dark:bg-[#252746] border border-[#C9C2FF] dark:border-[#494680] text-[#5145E5] dark:text-[#8B80FF] text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                title={`Netlify Database · ${workspaceId}`}
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#F0EEFF] dark:bg-[#252746] border border-[#C9C2FF] dark:border-[#494680] text-[#5145E5] dark:text-[#8B80FF] text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                {user.photoURL ? (
-                  <img
-                    src={user.photoURL}
-                    alt={user.displayName || 'User'}
-                    referrerPolicy="no-referrer"
-                    className="w-4 h-4 rounded-full object-cover"
-                  />
-                ) : (
-                  <Cloud className="w-3.5 h-3.5" />
-                )}
+                <Database className="w-3.5 h-3.5" />
                 <span>{syncing ? 'Syncing' : 'Synced'}</span>
               </button>
             ) : (
@@ -650,22 +651,34 @@ export const RiseStickyWindow: React.FC<RiseStickyWindowProps> = ({
                 }}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#5145E5] hover:bg-[#4338CA] dark:bg-[#7568F5] dark:hover:bg-[#8B80FF] text-white text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <CloudOff className="w-3 h-3" />
+                <Database className="w-3 h-3" />
                 <span>Sync</span>
               </button>
             )}
 
             {accountOpen && (
-              <div className="absolute right-0 top-full mt-2 w-64 rounded-xl bg-[#FFFFFF] dark:bg-[#222D40] border border-[#E5E8F0] dark:border-[#2B374A] shadow-xl p-3.5 z-40 space-y-3 text-left">
-                {isCloudMode && user ? (
+              <div className="absolute right-0 top-full mt-2 w-72 rounded-xl bg-[#FFFFFF] dark:bg-[#222D40] border border-[#E5E8F0] dark:border-[#2B374A] shadow-xl p-3.5 z-40 space-y-3 text-left">
+                {isCloudMode && workspaceId ? (
                   <>
-                    <div>
-                      <div className="text-xs font-semibold text-[#20283A] dark:text-[#EDF1F8] truncate">
-                        {user.displayName || 'Signed-in Workspace'}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#20283A] dark:text-[#EDF1F8] truncate">
+                          {workspaceId}
+                        </div>
+                        <div className="text-[11px] text-[#239B91] dark:text-[#38BDB1]">
+                          Connected to Netlify Database
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[#788399] dark:text-[#929FB4] truncate">
-                        {user.email}
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void onRefreshCloud()}
+                        disabled={syncing}
+                        title="Refresh from Netlify Database"
+                        aria-label="Refresh from Netlify Database"
+                        className="p-1.5 rounded-md border border-[#E5E8F0] dark:border-[#2B374A] text-[#788399] dark:text-[#929FB4] hover:text-[#5145E5] dark:hover:text-[#8B80FF] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                      </button>
                     </div>
                     {localDraftCount > 0 && (
                       <button
@@ -679,41 +692,119 @@ export const RiseStickyWindow: React.FC<RiseStickyWindowProps> = ({
                         Import {localDraftCount} local {localDraftCount === 1 ? 'task' : 'tasks'}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void onSignOut();
-                        setAccountOpen(false);
-                      }}
-                      className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#E5E8F0] dark:border-[#2B374A] text-[#20283A] dark:text-[#EDF1F8] hover:bg-[#F8F9FC] dark:hover:bg-[#1C2636] transition-colors cursor-pointer"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      <span>Sign out</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <div>
-                      <div className="text-xs font-semibold text-[#20283A] dark:text-[#EDF1F8]">
-                        Local IndexedDB Workspace
-                      </div>
-                      <p className="mt-1 text-[11px] text-[#788399] dark:text-[#929FB4] leading-relaxed">
-                        Tasks & layout preferences are stored locally in IndexedDB. Sign in with Google for cloud sync.
-                      </p>
-                    </div>
                     {authError && (
                       <p className="text-[11px] text-rose-600 dark:text-rose-400">{authError}</p>
                     )}
                     <button
                       type="button"
                       onClick={() => {
-                        void onSignIn();
+                        void onDisconnectWorkspace();
+                        setAccountOpen(false);
                       }}
-                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-[#5145E5] hover:bg-[#4338CA] dark:bg-[#7568F5] dark:hover:bg-[#8B80FF] text-white transition-colors cursor-pointer"
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#E5E8F0] dark:border-[#2B374A] text-[#20283A] dark:text-[#EDF1F8] hover:bg-[#F8F9FC] dark:hover:bg-[#1C2636] transition-colors cursor-pointer"
                     >
-                      <Cloud className="w-3.5 h-3.5" />
-                      <span>Sign in with Google</span>
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Disconnect</span>
                     </button>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <div className="text-xs font-semibold text-[#20283A] dark:text-[#EDF1F8]">
+                        Netlify Database Sync
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#788399] dark:text-[#929FB4] leading-relaxed">
+                        {databaseConfigured
+                          ? 'Sync tasks and layout preferences across devices with a passcode-protected workspace.'
+                          : 'Running locally with IndexedDB. Provision Netlify DB (`npx netlify db init`) or set NETLIFY_DATABASE_URL to enable cloud sync.'}
+                      </p>
+                    </div>
+
+                    {databaseConfigured && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          const ok = await onConnectWorkspace(
+                            workspaceInput,
+                            passcodeInput,
+                            workspaceMode
+                          );
+                          if (ok) {
+                            setPasscodeInput('');
+                            setAccountOpen(false);
+                          }
+                        }}
+                        className="space-y-2"
+                      >
+                        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#F4F5F9] dark:bg-[#10141E] border border-[#E5E8F0] dark:border-[#2B374A]">
+                          <button
+                            type="button"
+                            onClick={() => setWorkspaceMode('signin')}
+                            className={`py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
+                              workspaceMode === 'signin'
+                                ? 'bg-[#FFFFFF] dark:bg-[#222D40] text-[#5145E5] dark:text-[#8B80FF] shadow-xs'
+                                : 'text-[#788399] dark:text-[#929FB4]'
+                            }`}
+                          >
+                            Sign in
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setWorkspaceMode('create')}
+                            className={`py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
+                              workspaceMode === 'create'
+                                ? 'bg-[#FFFFFF] dark:bg-[#222D40] text-[#5145E5] dark:text-[#8B80FF] shadow-xs'
+                                : 'text-[#788399] dark:text-[#929FB4]'
+                            }`}
+                          >
+                            New workspace
+                          </button>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={workspaceInput}
+                          onChange={(e) => setWorkspaceInput(e.target.value)}
+                          placeholder="Workspace ID (e.g. studio-focus)"
+                          minLength={3}
+                          maxLength={64}
+                          required
+                          className="w-full px-2.5 py-1.5 text-xs bg-[#F8F9FC] dark:bg-[#10141E] border border-[#E5E8F0] dark:border-[#2B374A] rounded-md text-[#20283A] dark:text-[#EDF1F8] placeholder:text-[#788399] dark:placeholder:text-[#929FB4] focus:outline-none focus:ring-2 focus:ring-[#5145E5]/60"
+                        />
+
+                        <input
+                          type="password"
+                          value={passcodeInput}
+                          onChange={(e) => setPasscodeInput(e.target.value)}
+                          placeholder="Passcode (min 6 characters)"
+                          minLength={6}
+                          maxLength={128}
+                          required
+                          className="w-full px-2.5 py-1.5 text-xs bg-[#F8F9FC] dark:bg-[#10141E] border border-[#E5E8F0] dark:border-[#2B374A] rounded-md text-[#20283A] dark:text-[#EDF1F8] placeholder:text-[#788399] dark:placeholder:text-[#929FB4] focus:outline-none focus:ring-2 focus:ring-[#5145E5]/60"
+                        />
+
+                        {authError && (
+                          <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                            {authError}
+                          </p>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={syncing}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-[#5145E5] hover:bg-[#4338CA] dark:bg-[#7568F5] dark:hover:bg-[#8B80FF] disabled:opacity-50 text-white transition-colors cursor-pointer"
+                        >
+                          <Database className="w-3.5 h-3.5" />
+                          <span>
+                            {syncing
+                              ? 'Connecting...'
+                              : workspaceMode === 'create'
+                                ? 'Create & Sync'
+                                : 'Connect & Sync'}
+                          </span>
+                        </button>
+                      </form>
+                    )}
                   </>
                 )}
               </div>

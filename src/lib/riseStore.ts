@@ -1,28 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import {
-  auth,
-  db,
-  handleFirestoreError,
-  OperationType,
-  signInWithGoogle,
-  signOutUser,
-  testConnection,
-} from './firebase';
 import {
   idbLoadPreferences,
   idbLoadTasks,
@@ -195,10 +171,9 @@ function getInitialSyncPreferences(): LayoutPreferences {
   return DEFAULT_PREFERENCES;
 }
 
-function toMs(val: unknown): number {
-  if (val instanceof Timestamp) return val.toMillis();
-  if (typeof val === 'number') return val;
-  return Date.now();
+export interface WorkspaceSession {
+  workspaceId: string;
+  token: string;
 }
 
 export interface UndoEntry {
@@ -206,9 +181,30 @@ export interface UndoEntry {
   restore: () => Promise<void>;
 }
 
+async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {},
+  token?: string
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (!headers.has('content-type') && options.body) {
+    headers.set('content-type', 'application/json');
+  }
+  if (token) {
+    headers.set('authorization', `Bearer ${token}`);
+  }
+  const res = await fetch(path, { ...options, headers });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
 export function useRiseStore() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [session, setSession] = useState<WorkspaceSession | null>(null);
+  const [databaseConfigured, setDatabaseConfigured] = useState<boolean>(false);
+  const [healthChecked, setHealthChecked] = useState<boolean>(false);
   const [syncing, setSyncing] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [tasks, setTasks] = useState<RiseTask[]>(() => getInitialSyncTasks());
@@ -221,9 +217,30 @@ export function useRiseStore() {
   const prefSaveTimerRef = useRef<number | null>(null);
   const idbPrefSaveTimerRef = useRef<number | null>(null);
   const undoTimerRef = useRef<number | null>(null);
-  const cloudUidRef = useRef<string | null>(null);
+  const sessionRef = useRef<WorkspaceSession | null>(null);
+  sessionRef.current = session;
 
-  // Hydrate from IndexedDB on initial mount for authoritative local-first persistence
+  // Probe Netlify Database availability on mount
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await apiFetch<{ ok: boolean; databaseConfigured: boolean }>('/api/health');
+        if (active) {
+          setDatabaseConfigured(Boolean(res.databaseConfigured));
+        }
+      } catch {
+        if (active) setDatabaseConfigured(false);
+      } finally {
+        if (active) setHealthChecked(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Hydrate from IndexedDB on initial mount
   useEffect(() => {
     let active = true;
     void (async () => {
@@ -231,7 +248,7 @@ export function useRiseStore() {
         idbLoadTasks(),
         idbLoadPreferences(),
       ]);
-      if (!active || cloudUidRef.current) return;
+      if (!active || sessionRef.current) return;
 
       if (idbTasksRes.tasks) {
         setTasks(idbTasksRes.tasks);
@@ -251,119 +268,42 @@ export function useRiseStore() {
     };
   }, []);
 
-  // Boot connection check & auth listener
-  useEffect(() => {
-    void testConnection();
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-      setAuthError(null);
-      cloudUidRef.current = nextUser && nextUser.emailVerified ? nextUser.uid : null;
-
-      if (!nextUser) {
-        const [localRes, localPrefs] = await Promise.all([
-          idbLoadTasks(),
-          idbLoadPreferences(),
-        ]);
-        if (localRes.tasks) setTasks(localRes.tasks);
-        if (localPrefs) {
-          setPreferences(sanitizePreferences({ ...DEFAULT_PREFERENCES, ...localPrefs }));
-        }
-      } else {
-        const localRes = await idbLoadTasks();
-        const nonSeed = (localRes.tasks || []).filter((t) => !t.id.startsWith('seed-'));
-        setLocalDraftCount(nonSeed.length);
+  // Sync from Netlify Database when connected
+  const refreshCloudWorkspace = useCallback(async (activeSession: WorkspaceSession) => {
+    setSyncing(true);
+    setAuthError(null);
+    try {
+      const [tasksRes, prefsRes] = await Promise.all([
+        apiFetch<{ tasks: RiseTask[] }>('/api/tasks', {}, activeSession.token),
+        apiFetch<{ preferences: LayoutPreferences | null }>(
+          '/api/preferences',
+          {},
+          activeSession.token
+        ),
+      ]);
+      setTasks(tasksRes.tasks);
+      if (prefsRes.preferences) {
+        setPreferences(sanitizePreferences(prefsRes.preferences));
       }
-    });
-    return unsub;
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to sync with Netlify Database.');
+    } finally {
+      setSyncing(false);
+    }
   }, []);
 
-  const cloudUid = user && user.emailVerified ? user.uid : null;
-
   useEffect(() => {
-    if (!authReady || !cloudUid) return;
+    if (!session) return;
+    void refreshCloudWorkspace(session);
 
-    setSyncing(true);
-    const tasksPath = `users/${cloudUid}/tasks`;
-    const tasksQuery = query(
-      collection(db, tasksPath),
-      where('ownerId', '==', cloudUid),
-      limit(200)
-    );
-
-    const unsubTasks = onSnapshot(
-      tasksQuery,
-      (snapshot) => {
-        const loaded: RiseTask[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            ownerId: String(data.ownerId ?? cloudUid),
-            title: String(data.title ?? ''),
-            notes: String(data.notes ?? ''),
-            stage: (data.stage as WorkflowStage) ?? 'tasks',
-            priority: (data.priority as TaskPriority) ?? 'normal',
-            archived: Boolean(data.archived),
-            order: typeof data.order === 'number' ? data.order : 0,
-            startedAtMs: typeof data.startedAtMs === 'number' ? data.startedAtMs : 0,
-            pendingAtMs: typeof data.pendingAtMs === 'number' ? data.pendingAtMs : 0,
-            completedAtMs: typeof data.completedAtMs === 'number' ? data.completedAtMs : 0,
-            archivedAtMs: typeof data.archivedAtMs === 'number' ? data.archivedAtMs : 0,
-            createdAtMs: toMs(data.createdAt),
-            updatedAtMs: toMs(data.updatedAt),
-          };
-        });
-        setTasks(loaded);
-        setSyncing(false);
-      },
-      (error) => {
-        setSyncing(false);
-        handleFirestoreError(error, OperationType.LIST, tasksPath);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && sessionRef.current) {
+        void refreshCloudWorkspace(sessionRef.current);
       }
-    );
-
-    const prefPath = `users/${cloudUid}/preferences/layout`;
-    const unsubPrefs = onSnapshot(
-      doc(db, 'users', cloudUid, 'preferences', 'layout'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          setPreferences((prev) =>
-            sanitizePreferences({
-              ...prev,
-              layoutMode: data.layoutMode === 'manual' ? 'manual' : 'auto',
-              windowWidth:
-                typeof data.windowWidth === 'number' ? data.windowWidth : prev.windowWidth,
-              windowHeight:
-                typeof data.windowHeight === 'number' ? data.windowHeight : prev.windowHeight,
-              manualTasksRatio:
-                typeof data.manualTasksRatio === 'number'
-                  ? data.manualTasksRatio
-                  : prev.manualTasksRatio,
-              manualMiddleRatio:
-                typeof data.manualMiddleRatio === 'number'
-                  ? data.manualMiddleRatio
-                  : prev.manualMiddleRatio,
-              manualOngoingSubRatio:
-                typeof data.manualOngoingSubRatio === 'number'
-                  ? data.manualOngoingSubRatio
-                  : prev.manualOngoingSubRatio,
-              theme: data.theme === 'dark' ? 'dark' : 'light',
-              showArchived: Boolean(data.showArchived),
-            })
-          );
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, prefPath);
-      }
-    );
-
-    return () => {
-      unsubTasks();
-      unsubPrefs();
     };
-  }, [authReady, cloudUid]);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [session, refreshCloudWorkspace]);
 
   // Apply .dark class to <html> cleanly whenever theme changes
   useEffect(() => {
@@ -403,27 +343,30 @@ export function useRiseStore() {
           void idbSavePreferences(next);
         }, 160);
 
-        if (cloudUid) {
+        const activeSession = sessionRef.current;
+        if (activeSession) {
           if (prefSaveTimerRef.current) {
             window.clearTimeout(prefSaveTimerRef.current);
           }
-          prefSaveTimerRef.current = window.setTimeout(async () => {
-            const prefPath = `users/${cloudUid}/preferences/layout`;
-            try {
-              await setDoc(doc(db, 'users', cloudUid, 'preferences', 'layout'), {
-                ownerId: cloudUid,
-                ...next,
-                updatedAt: serverTimestamp(),
-              });
-            } catch (error) {
-              handleFirestoreError(error, OperationType.WRITE, prefPath);
-            }
-          }, 700);
+          prefSaveTimerRef.current = window.setTimeout(() => {
+            void apiFetch(
+              '/api/preferences',
+              {
+                method: 'PUT',
+                body: JSON.stringify(next),
+              },
+              activeSession.token
+            ).catch((err) => {
+              setAuthError(
+                err instanceof Error ? err.message : 'Failed to save preferences to database.'
+              );
+            });
+          }, 550);
         }
         return next;
       });
     },
-    [cloudUid]
+    []
   );
 
   const addTask = useCallback(
@@ -438,9 +381,10 @@ export function useRiseStore() {
       const minOrder = tasksInStage.reduce((acc, t) => Math.min(acc, t.order), 1000);
       const nextOrder = tasksInStage.length > 0 ? minOrder - 100 : 1000;
 
+      const activeSession = sessionRef.current;
       const newTask: RiseTask = {
         id,
-        ownerId: cloudUid ?? 'local',
+        ownerId: activeSession?.workspaceId ?? 'local',
         title,
         notes,
         stage: 'tasks',
@@ -455,37 +399,29 @@ export function useRiseStore() {
         updatedAtMs: now,
       };
 
-      if (!cloudUid) {
-        setTasks((prev) => {
-          const updated = [newTask, ...prev];
-          void idbSaveTasks(updated);
-          return updated;
-        });
-        return;
-      }
+      setTasks((prev) => {
+        const updated = [newTask, ...prev];
+        if (!activeSession) void idbSaveTasks(updated);
+        return updated;
+      });
 
-      const path = `users/${cloudUid}/tasks/${id}`;
-      try {
-        await setDoc(doc(db, 'users', cloudUid, 'tasks', id), {
-          ownerId: cloudUid,
-          title,
-          notes,
-          stage: 'tasks',
-          priority,
-          archived: false,
-          order: nextOrder,
-          startedAtMs: 0,
-          pendingAtMs: 0,
-          completedAtMs: 0,
-          archivedAtMs: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, path);
+      if (activeSession) {
+        try {
+          const res = await apiFetch<{ task: RiseTask }>(
+            '/api/tasks',
+            {
+              method: 'POST',
+              body: JSON.stringify(newTask),
+            },
+            activeSession.token
+          );
+          setTasks((prev) => prev.map((t) => (t.id === id ? res.task : t)));
+        } catch (err) {
+          setAuthError(err instanceof Error ? err.message : 'Failed to create task.');
+        }
       }
     },
-    [cloudUid, tasks]
+    [tasks]
   );
 
   const updateTaskContent = useCallback(
@@ -506,38 +442,43 @@ export function useRiseStore() {
         return;
       }
 
-      if (!cloudUid) {
-        setTasks((prev) => {
-          const updated = prev.map((t) =>
-            t.id === taskId
-              ? {
-                  ...t,
-                  title: nextTitle,
-                  notes: nextNotes,
-                  priority: nextPriority,
-                  updatedAtMs: Date.now(),
-                }
-              : t
-          );
-          void idbSaveTasks(updated);
-          return updated;
-        });
-        return;
-      }
+      const activeSession = sessionRef.current;
+      setTasks((prev) => {
+        const updated = prev.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                title: nextTitle,
+                notes: nextNotes,
+                priority: nextPriority,
+                updatedAtMs: Date.now(),
+              }
+            : t
+        );
+        if (!activeSession) void idbSaveTasks(updated);
+        return updated;
+      });
 
-      const path = `users/${cloudUid}/tasks/${taskId}`;
-      try {
-        await updateDoc(doc(db, 'users', cloudUid, 'tasks', taskId), {
-          title: nextTitle,
-          notes: nextNotes,
-          priority: nextPriority,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, path);
+      if (activeSession) {
+        try {
+          await apiFetch(
+            `/api/tasks/${encodeURIComponent(taskId)}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify({
+                title: nextTitle,
+                notes: nextNotes,
+                priority: nextPriority,
+              }),
+            },
+            activeSession.token
+          );
+        } catch (err) {
+          setAuthError(err instanceof Error ? err.message : 'Failed to update task.');
+        }
       }
     },
-    [cloudUid, tasks]
+    [tasks]
   );
 
   const moveTaskToStage = useCallback(
@@ -558,9 +499,7 @@ export function useRiseStore() {
             : existing.startedAtMs || now;
 
       const nextPendingAtMs =
-        targetStage === 'pending'
-          ? existing.pendingAtMs || now
-          : existing.pendingAtMs;
+        targetStage === 'pending' ? existing.pendingAtMs || now : existing.pendingAtMs;
 
       const nextCompletedAtMs = targetStage === 'completed' ? now : 0;
 
@@ -574,29 +513,33 @@ export function useRiseStore() {
         archivedAtMs: 0,
       };
 
-      const applyLocalOrCloud = async (payload: typeof stageUpdate) => {
-        if (!cloudUid) {
-          setTasks((prev) => {
-            const updated = prev.map((t) =>
-              t.id === taskId ? { ...t, ...payload, updatedAtMs: Date.now() } : t
+      const applyState = async (payload: typeof stageUpdate) => {
+        const activeSession = sessionRef.current;
+        setTasks((prev) => {
+          const updated = prev.map((t) =>
+            t.id === taskId ? { ...t, ...payload, updatedAtMs: Date.now() } : t
+          );
+          if (!activeSession) void idbSaveTasks(updated);
+          return updated;
+        });
+
+        if (activeSession) {
+          try {
+            await apiFetch(
+              `/api/tasks/${encodeURIComponent(taskId)}`,
+              {
+                method: 'PATCH',
+                body: JSON.stringify(payload),
+              },
+              activeSession.token
             );
-            void idbSaveTasks(updated);
-            return updated;
-          });
-          return;
-        }
-        const path = `users/${cloudUid}/tasks/${taskId}`;
-        try {
-          await updateDoc(doc(db, 'users', cloudUid, 'tasks', taskId), {
-            ...payload,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.UPDATE, path);
+          } catch (err) {
+            setAuthError(err instanceof Error ? err.message : 'Failed to move task.');
+          }
         }
       };
 
-      await applyLocalOrCloud(stageUpdate);
+      await applyState(stageUpdate);
 
       if (!skipUndo) {
         const stageLabels: Record<WorkflowStage, string> = {
@@ -608,7 +551,7 @@ export function useRiseStore() {
         scheduleUndo({
           label: `Moved "${existing.title.slice(0, 28)}" to ${stageLabels[targetStage]}`,
           restore: async () => {
-            await applyLocalOrCloud({
+            await applyState({
               stage: existing.stage,
               order: existing.order,
               startedAtMs: existing.startedAtMs,
@@ -621,7 +564,7 @@ export function useRiseStore() {
         });
       }
     },
-    [cloudUid, scheduleUndo, tasks]
+    [scheduleUndo, tasks]
   );
 
   const toggleArchiveTask = useCallback(
@@ -633,27 +576,30 @@ export function useRiseStore() {
       const nextArchivedAtMs = archived ? now : 0;
 
       const apply = async (nextArchived: boolean, nextAtMs: number) => {
-        if (!cloudUid) {
-          setTasks((prev) => {
-            const updated = prev.map((t) =>
-              t.id === taskId
-                ? { ...t, archived: nextArchived, archivedAtMs: nextAtMs, updatedAtMs: Date.now() }
-                : t
+        const activeSession = sessionRef.current;
+        setTasks((prev) => {
+          const updated = prev.map((t) =>
+            t.id === taskId
+              ? { ...t, archived: nextArchived, archivedAtMs: nextAtMs, updatedAtMs: Date.now() }
+              : t
+          );
+          if (!activeSession) void idbSaveTasks(updated);
+          return updated;
+        });
+
+        if (activeSession) {
+          try {
+            await apiFetch(
+              `/api/tasks/${encodeURIComponent(taskId)}`,
+              {
+                method: 'PATCH',
+                body: JSON.stringify({ archived: nextArchived, archivedAtMs: nextAtMs }),
+              },
+              activeSession.token
             );
-            void idbSaveTasks(updated);
-            return updated;
-          });
-          return;
-        }
-        const path = `users/${cloudUid}/tasks/${taskId}`;
-        try {
-          await updateDoc(doc(db, 'users', cloudUid, 'tasks', taskId), {
-            archived: nextArchived,
-            archivedAtMs: nextAtMs,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.UPDATE, path);
+          } catch (err) {
+            setAuthError(err instanceof Error ? err.message : 'Failed to archive task.');
+          }
         }
       };
 
@@ -668,181 +614,187 @@ export function useRiseStore() {
         },
       });
     },
-    [cloudUid, scheduleUndo, tasks]
+    [scheduleUndo, tasks]
   );
 
   const archiveAllCompleted = useCallback(async () => {
     const targets = tasks.filter((t) => t.stage === 'completed' && !t.archived);
     if (targets.length === 0) return;
     const now = Date.now();
+    const activeSession = sessionRef.current;
 
-    if (!cloudUid) {
-      setTasks((prev) => {
-        const updated = prev.map((t) =>
-          t.stage === 'completed' && !t.archived
-            ? { ...t, archived: true, archivedAtMs: now, updatedAtMs: now }
-            : t
-        );
-        void idbSaveTasks(updated);
-        return updated;
-      });
-      return;
-    }
-
-    const batch = writeBatch(db);
-    targets.forEach((t) => {
-      batch.update(doc(db, 'users', cloudUid, 'tasks', t.id), {
-        archived: true,
-        archivedAtMs: now,
-        updatedAt: serverTimestamp(),
-      });
+    setTasks((prev) => {
+      const updated = prev.map((t) =>
+        t.stage === 'completed' && !t.archived
+          ? { ...t, archived: true, archivedAtMs: now, updatedAtMs: now }
+          : t
+      );
+      if (!activeSession) void idbSaveTasks(updated);
+      return updated;
     });
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `users/${cloudUid}/tasks`);
+
+    if (activeSession) {
+      try {
+        await apiFetch(
+          '/api/tasks/archive-completed',
+          { method: 'POST' },
+          activeSession.token
+        );
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : 'Failed to archive tasks.');
+      }
     }
-  }, [cloudUid, tasks]);
+  }, [tasks]);
 
   const deleteTask = useCallback(
     async (taskId: string) => {
       const existing = tasks.find((t) => t.id === taskId);
       if (!existing) return;
 
-      if (!cloudUid) {
-        setTasks((prev) => {
-          const updated = prev.filter((t) => t.id !== taskId);
-          void idbSaveTasks(updated);
-          return updated;
-        });
-        scheduleUndo({
-          label: `Deleted "${existing.title.slice(0, 28)}"`,
-          restore: async () => {
-            setTasks((prev) => {
-              const updated = [existing, ...prev];
-              void idbSaveTasks(updated);
-              return updated;
-            });
-          },
-        });
-        return;
+      const activeSession = sessionRef.current;
+      setTasks((prev) => {
+        const updated = prev.filter((t) => t.id !== taskId);
+        if (!activeSession) void idbSaveTasks(updated);
+        return updated;
+      });
+
+      if (activeSession) {
+        try {
+          await apiFetch(
+            `/api/tasks/${encodeURIComponent(taskId)}`,
+            { method: 'DELETE' },
+            activeSession.token
+          );
+        } catch (err) {
+          setAuthError(err instanceof Error ? err.message : 'Failed to delete task.');
+        }
       }
 
-      const path = `users/${cloudUid}/tasks/${taskId}`;
-      try {
-        await deleteDoc(doc(db, 'users', cloudUid, 'tasks', taskId));
-        scheduleUndo({
-          label: `Deleted "${existing.title.slice(0, 28)}"`,
-          restore: async () => {
-            await setDoc(doc(db, 'users', cloudUid, 'tasks', existing.id), {
-              ownerId: cloudUid,
-              title: existing.title,
-              notes: existing.notes,
-              stage: existing.stage,
-              priority: existing.priority,
-              archived: existing.archived,
-              order: existing.order,
-              startedAtMs: existing.startedAtMs,
-              pendingAtMs: existing.pendingAtMs,
-              completedAtMs: existing.completedAtMs,
-              archivedAtMs: existing.archivedAtMs,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          },
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, path);
-      }
+      scheduleUndo({
+        label: `Deleted "${existing.title.slice(0, 28)}"`,
+        restore: async () => {
+          const currentSession = sessionRef.current;
+          setTasks((prev) => {
+            const updated = [existing, ...prev];
+            if (!currentSession) void idbSaveTasks(updated);
+            return updated;
+          });
+          if (currentSession) {
+            await apiFetch(
+              '/api/tasks',
+              {
+                method: 'POST',
+                body: JSON.stringify(existing),
+              },
+              currentSession.token
+            );
+          }
+        },
+      });
     },
-    [cloudUid, scheduleUndo, tasks]
+    [scheduleUndo, tasks]
   );
 
   const importLocalDraftsToCloud = useCallback(async () => {
-    if (!cloudUid) return;
+    const activeSession = sessionRef.current;
+    if (!activeSession) return;
     try {
       const localRes = await idbLoadTasks();
       const localList = (localRes.tasks || []).filter((t) => !t.id.startsWith('seed-'));
       if (localList.length === 0) return;
 
-      const batch = writeBatch(db);
-      localList.slice(0, 50).forEach((t) => {
-        const cleanId = t.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || generateTaskId();
-        batch.set(doc(db, 'users', cloudUid, 'tasks', cleanId), {
-          ownerId: cloudUid,
-          title: sanitizeTitle(t.title) || 'Untitled task',
-          notes: sanitizeNotes(t.notes || ''),
-          stage: t.stage,
-          priority: t.priority === 'high' ? 'high' : 'normal',
-          archived: t.stage === 'completed' ? Boolean(t.archived) : false,
-          order: typeof t.order === 'number' ? t.order : 1000,
-          startedAtMs: Math.max(0, t.startedAtMs || 0),
-          pendingAtMs: Math.max(0, t.pendingAtMs || 0),
-          completedAtMs: Math.max(0, t.completedAtMs || 0),
-          archivedAtMs: t.stage === 'completed' ? Math.max(0, t.archivedAtMs || 0) : 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      });
-      await batch.commit();
+      await apiFetch(
+        '/api/tasks/import',
+        {
+          method: 'POST',
+          body: JSON.stringify({ tasks: localList.slice(0, 100) }),
+        },
+        activeSession.token
+      );
       setLocalDraftCount(0);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `users/${cloudUid}/tasks`);
+      await refreshCloudWorkspace(activeSession);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Failed to import local tasks.');
     }
-  }, [cloudUid]);
+  }, [refreshCloudWorkspace]);
 
   const loadSampleWorkflow = useCallback(async () => {
-    if (!cloudUid) {
-      const fresh = STARTER_SEED_TASKS.map((t) => ({
-        ...t,
-        id: generateTaskId(),
-        ownerId: 'local',
-      }));
+    const activeSession = sessionRef.current;
+    const fresh = STARTER_SEED_TASKS.map((t) => ({
+      ...t,
+      id: generateTaskId(),
+      ownerId: activeSession?.workspaceId ?? 'local',
+    }));
+
+    if (!activeSession) {
       setTasks(fresh);
       void idbSaveTasks(fresh);
       return;
     }
-    const batch = writeBatch(db);
-    STARTER_SEED_TASKS.forEach((t) => {
-      const id = generateTaskId();
-      batch.set(doc(db, 'users', cloudUid, 'tasks', id), {
-        ownerId: cloudUid,
-        title: t.title,
-        notes: t.notes,
-        stage: t.stage,
-        priority: t.priority,
-        archived: t.archived,
-        order: t.order,
-        startedAtMs: t.startedAtMs,
-        pendingAtMs: t.pendingAtMs,
-        completedAtMs: t.completedAtMs,
-        archivedAtMs: t.archivedAtMs,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    });
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `users/${cloudUid}/tasks`);
-    }
-  }, [cloudUid]);
 
-  const handleSignIn = useCallback(async () => {
-    setAuthError(null);
     try {
-      await signInWithGoogle();
+      await apiFetch(
+        '/api/tasks/import',
+        {
+          method: 'POST',
+          body: JSON.stringify({ tasks: fresh }),
+        },
+        activeSession.token
+      );
+      await refreshCloudWorkspace(activeSession);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-in could not be completed.');
+      setAuthError(err instanceof Error ? err.message : 'Failed to load sample tasks.');
     }
-  }, []);
+  }, [refreshCloudWorkspace]);
 
-  const handleSignOut = useCallback(async () => {
+  const connectWorkspace = useCallback(
+    async (workspaceId: string, passcode: string, mode: 'create' | 'signin') => {
+      setAuthError(null);
+      setSyncing(true);
+      try {
+        const res = await apiFetch<{ token: string; workspaceId: string }>(
+          '/api/workspace/connect',
+          {
+            method: 'POST',
+            body: JSON.stringify({ workspaceId, passcode, mode }),
+          }
+        );
+        const localRes = await idbLoadTasks();
+        const nonSeed = (localRes.tasks || []).filter((t) => !t.id.startsWith('seed-'));
+        setLocalDraftCount(nonSeed.length);
+        setSession({ workspaceId: res.workspaceId, token: res.token });
+        return true;
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : 'Could not connect workspace.');
+        setSyncing(false);
+        return false;
+      }
+    },
+    []
+  );
+
+  const disconnectWorkspace = useCallback(async () => {
+    const activeSession = sessionRef.current;
     setAuthError(null);
-    try {
-      await signOutUser();
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-out failed.');
+    if (activeSession) {
+      try {
+        await apiFetch(
+          '/api/workspace/logout',
+          { method: 'POST' },
+          activeSession.token
+        );
+      } catch {
+        // ignore network errors on logout
+      }
+    }
+    setSession(null);
+    const [localRes, localPrefs] = await Promise.all([
+      idbLoadTasks(),
+      idbLoadPreferences(),
+    ]);
+    if (localRes.tasks) setTasks(localRes.tasks);
+    if (localPrefs) {
+      setPreferences(sanitizePreferences({ ...DEFAULT_PREFERENCES, ...localPrefs }));
     }
   }, []);
 
@@ -872,9 +824,10 @@ export function useRiseStore() {
   }, [tasks, preferences.showArchived]);
 
   return {
-    user,
-    authReady,
-    isCloudMode: Boolean(cloudUid),
+    workspaceId: session?.workspaceId ?? null,
+    isCloudMode: Boolean(session),
+    databaseConfigured,
+    healthChecked,
     syncing,
     authError,
     tasks,
@@ -891,8 +844,9 @@ export function useRiseStore() {
     deleteTask,
     importLocalDraftsToCloud,
     loadSampleWorkflow,
-    handleSignIn,
-    handleSignOut,
+    connectWorkspace,
+    disconnectWorkspace,
+    refreshCloud: () => (session ? refreshCloudWorkspace(session) : Promise.resolve()),
     dismissUndo,
   };
 }

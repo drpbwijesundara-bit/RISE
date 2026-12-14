@@ -9,8 +9,9 @@ import { useRiseStore } from './lib/riseStore';
 
 function RiseWorkspace() {
   const {
-    user,
+    workspaceId,
     isCloudMode,
+    databaseConfigured,
     syncing,
     authError,
     localDraftCount,
@@ -26,8 +27,9 @@ function RiseWorkspace() {
     deleteTask,
     importLocalDraftsToCloud,
     loadSampleWorkflow,
-    handleSignIn,
-    handleSignOut,
+    connectWorkspace,
+    disconnectWorkspace,
+    refreshCloud,
     dismissUndo,
   } = useRiseStore();
 
@@ -42,8 +44,9 @@ function RiseWorkspace() {
       }`}
     >
       <RiseStickyWindow
-        user={user}
+        workspaceId={workspaceId}
         isCloudMode={isCloudMode}
+        databaseConfigured={databaseConfigured}
         syncing={syncing}
         authError={authError}
         localDraftCount={localDraftCount}
@@ -58,8 +61,9 @@ function RiseWorkspace() {
         onDeleteTask={deleteTask}
         onImportLocalDrafts={importLocalDraftsToCloud}
         onLoadSampleWorkflow={loadSampleWorkflow}
-        onSignIn={handleSignIn}
-        onSignOut={handleSignOut}
+        onConnectWorkspace={connectWorkspace}
+        onDisconnectWorkspace={disconnectWorkspace}
+        onRefreshCloud={refreshCloud}
       />
 
       {undoEntry && (
