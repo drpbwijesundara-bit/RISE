@@ -148,7 +148,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
   if (!isDatabaseConfigured()) {
     return jsonResponse(
       {
-        error: 'Netlify Database (NETLIFY_DATABASE_URL) is not configured in this environment.',
+        error: 'Netlify Database is not available in this environment.',
         databaseConfigured: false,
       },
       503

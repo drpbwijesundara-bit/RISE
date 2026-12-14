@@ -1,4 +1,4 @@
--- RISE Netlify Database (Neon PostgreSQL) Schema
+-- RISE task workspace schema (applied automatically by Netlify Database at deploy time)
 
 CREATE TABLE IF NOT EXISTS rise_workspaces (
   id TEXT PRIMARY KEY,

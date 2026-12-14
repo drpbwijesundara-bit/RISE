@@ -716,7 +716,7 @@ export const RiseStickyWindow: React.FC<RiseStickyWindowProps> = ({
                       <p className="mt-1 text-[11px] text-[#788399] dark:text-[#929FB4] leading-relaxed">
                         {databaseConfigured
                           ? 'Sync tasks and layout preferences across devices with a passcode-protected workspace.'
-                          : 'Running locally with IndexedDB. Provision Netlify DB (`npx netlify db init`) or set NETLIFY_DATABASE_URL to enable cloud sync.'}
+                          : 'Running locally with IndexedDB. Cloud sync turns on automatically when deployed to Netlify with Netlify Database.'}
                       </p>
                     </div>
 

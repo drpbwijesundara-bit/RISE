@@ -1,89 +1,53 @@
-import { neon } from '@netlify/neon';
+import { getConnectionString, getDatabase, type DatabaseConnection } from '@netlify/database';
 
-type SqlClient = ReturnType<typeof neon>;
+/**
+ * Netlify Database client.
+ *
+ * On Netlify the connection is provisioned and injected automatically (NETLIFY_DB_URL),
+ * including an isolated database branch for every deploy preview. For local development
+ * outside `netlify dev`, a legacy NETLIFY_DATABASE_URL connection string is also accepted.
+ *
+ * The schema is managed by migrations in netlify/database/migrations, which Netlify applies
+ * automatically during each deploy.
+ */
+
+type SqlClient = DatabaseConnection['sql'];
 
 let cachedSql: SqlClient | null = null;
-let schemaInitPromise: Promise<void> | null = null;
+
+function explicitConnectionString(): string | undefined {
+  const legacy = process.env.NETLIFY_DATABASE_URL?.trim();
+  return legacy ? legacy : undefined;
+}
 
 export function isDatabaseConfigured(): boolean {
-  return Boolean(process.env.NETLIFY_DATABASE_URL && process.env.NETLIFY_DATABASE_URL.trim());
+  if (explicitConnectionString()) return true;
+  try {
+    return Boolean(getConnectionString());
+  } catch {
+    return false;
+  }
 }
 
 export function getSql(): SqlClient {
   if (!isDatabaseConfigured()) {
-    throw new Error('NETLIFY_DATABASE_URL is not configured');
+    throw new Error('Netlify Database is not configured');
   }
   if (!cachedSql) {
-    cachedSql = neon();
+    let connectionString: string | undefined;
+    try {
+      getConnectionString();
+    } catch {
+      connectionString = explicitConnectionString();
+    }
+    cachedSql = getDatabase(connectionString ? { connectionString } : undefined).sql;
   }
   return cachedSql;
 }
 
+/** Lightweight connectivity check; schema itself is created by deploy-time migrations. */
 export async function ensureSchema(): Promise<void> {
   if (!isDatabaseConfigured()) return;
-  if (schemaInitPromise) return schemaInitPromise;
-
-  schemaInitPromise = (async () => {
-    const sql = getSql();
-    await sql`
-      CREATE TABLE IF NOT EXISTS rise_workspaces (
-        id TEXT PRIMARY KEY,
-        passcode_hash TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `;
-    await sql`
-      CREATE TABLE IF NOT EXISTS rise_sessions (
-        token_hash TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES rise_workspaces(id) ON DELETE CASCADE,
-        expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `;
-    await sql`
-      CREATE INDEX IF NOT EXISTS idx_rise_sessions_workspace
-      ON rise_sessions(workspace_id)
-    `;
-    await sql`
-      CREATE TABLE IF NOT EXISTS rise_tasks (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES rise_workspaces(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        notes TEXT NOT NULL DEFAULT '',
-        stage TEXT NOT NULL CHECK (stage IN ('tasks', 'ongoing', 'pending', 'completed')),
-        priority TEXT NOT NULL CHECK (priority IN ('normal', 'high')),
-        archived BOOLEAN NOT NULL DEFAULT FALSE,
-        sort_order DOUBLE PRECISION NOT NULL DEFAULT 1000,
-        started_at_ms BIGINT NOT NULL DEFAULT 0,
-        pending_at_ms BIGINT NOT NULL DEFAULT 0,
-        completed_at_ms BIGINT NOT NULL DEFAULT 0,
-        archived_at_ms BIGINT NOT NULL DEFAULT 0,
-        created_at_ms BIGINT NOT NULL,
-        updated_at_ms BIGINT NOT NULL
-      )
-    `;
-    await sql`
-      CREATE INDEX IF NOT EXISTS idx_rise_tasks_workspace_stage
-      ON rise_tasks(workspace_id, stage, sort_order)
-    `;
-    await sql`
-      CREATE TABLE IF NOT EXISTS rise_preferences (
-        workspace_id TEXT PRIMARY KEY REFERENCES rise_workspaces(id) ON DELETE CASCADE,
-        layout_mode TEXT NOT NULL CHECK (layout_mode IN ('auto', 'manual')),
-        window_width INTEGER NOT NULL,
-        window_height INTEGER NOT NULL,
-        manual_tasks_ratio DOUBLE PRECISION NOT NULL,
-        manual_middle_ratio DOUBLE PRECISION NOT NULL,
-        manual_ongoing_sub_ratio DOUBLE PRECISION NOT NULL,
-        theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')),
-        show_archived BOOLEAN NOT NULL DEFAULT FALSE,
-        updated_at_ms BIGINT NOT NULL
-      )
-    `;
-  })().catch((err) => {
-    schemaInitPromise = null;
-    throw err;
-  });
-
-  return schemaInitPromise;
+  const sql = getSql();
+  await sql`SELECT 1`;
 }
